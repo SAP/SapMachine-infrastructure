@@ -5,6 +5,7 @@ on:
     branches: [master]
     paths:
       - 'dockerfiles/**/gardenlinux/**'
+      - 'releases.json'
   workflow_dispatch:
     inputs:
       sapMachineVersion:
@@ -50,21 +51,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Fetch releases.json
+      - name: Validate releases.json
         run: |
-          HTTP_CODE=$(curl -sL -w "%{http_code}" \
-            -H "Authorization: token ${{ secrets.GHE_PAT }}" \
-            -H "Accept: application/vnd.github.raw+json" \
-            "https://github.tools.sap/api/v3/repos/SapMachine/SapMachine-infrastructure/contents/releases.json?ref=master" \
-            -o releases.json)
-          echo "HTTP status: $HTTP_CODE"
-
-          if [[ "$HTTP_CODE" != "200" ]]; then
-            echo "::error::Failed to fetch releases.json (HTTP $HTTP_CODE)"
-            cat releases.json || true
-            exit 1
-          fi
-
           if ! jq empty releases.json 2>/dev/null; then
             echo "::error::releases.json is not valid JSON. Content:"
             head -20 releases.json
