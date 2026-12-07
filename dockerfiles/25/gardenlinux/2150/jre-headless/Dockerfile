@@ -1,4 +1,4 @@
-FROM ghcr.io/gardenlinux/gardenlinux:2150.15.0
+FROM ghcr.io/gardenlinux/gardenlinux:2150.17.0
 
 ENV LANG=C.UTF-8
 ENV JAVA_VERSION=25.0.5.1
