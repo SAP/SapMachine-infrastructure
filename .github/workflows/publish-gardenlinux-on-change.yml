@@ -26,7 +26,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: "gardenlinux-publish"
@@ -39,17 +38,18 @@ jobs:
   # ============================================================================
   detect-changes:
     name: Detect changed GardenLinux Dockerfiles
-    environment:
-      name: github-pages
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     outputs:
       matrix: ${{ steps.build-matrix.outputs.matrix }}
       has_changes: ${{ steps.build-matrix.outputs.has_changes }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Validate releases.json
         run: |
@@ -68,14 +68,20 @@ jobs:
 
       - name: Detect changes and build matrix
         id: build-matrix
+        # Untrusted values are passed via env and referenced as quoted shell
+        # variables, never interpolated into the script with ${{ }}.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SM_INPUT: ${{ inputs.sapMachineVersion }}
+          GL_INPUT: ${{ inputs.gardenLinuxVersion }}
+          FLAVOUR_INPUT: ${{ inputs.flavour }}
+          BASE: ${{ github.event.before }}
+          HEAD: ${{ github.sha }}
         run: |
           set -euo pipefail
 
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             # --- Manual dispatch: build combinations based on provided inputs ---
-            SM_INPUT="${{ inputs.sapMachineVersion }}"
-            GL_INPUT="${{ inputs.gardenLinuxVersion }}"
-            FLAVOUR_INPUT="${{ inputs.flavour }}"
 
             echo "Manual dispatch — SM: '${SM_INPUT}', GL: '${GL_INPUT}', Flavour: '${FLAVOUR_INPUT}'"
 
@@ -132,9 +138,6 @@ jobs:
 
           else
             # --- Auto-detect from git diff (push event) ---
-            BASE="${{ github.event.before }}"
-            HEAD="${{ github.sha }}"
-
             echo "Diffing ${BASE}..${HEAD}"
             CHANGED_FILES=$(git diff --name-only "${BASE}" "${HEAD}" || true)
 
@@ -208,6 +211,20 @@ jobs:
             exit 0
           fi
 
+          # Strictly validate every value that ends up in the build matrix, as
+          # releases.json content is consumed by the packages:write publish job.
+          INVALID=$(echo "$MATRIX_ITEMS" | jq -c '[.[] | select(
+              (.sapMachineVersion      | test("^[0-9]+$") | not) or
+              (.gardenLinuxVersion     | test("^[0-9]+$") | not) or
+              (.sapMachineFullVersion  | test("^[0-9]+(\\.[0-9]+)*$") | not) or
+              (.gardenLinuxFullVersion | test("^[0-9]+(\\.[0-9]+)*$") | not) or
+              (.flavour                | test("^[a-z]+(-[a-z]+)*$") | not)
+            )]')
+          if [[ "$INVALID" != "[]" ]]; then
+            echo "::error::Invalid version/flavour values in build matrix: $INVALID"
+            exit 1
+          fi
+
           # Sort: SM version asc → GL version asc → flavour (jdk last)
           MATRIX_ITEMS=$(echo "$MATRIX_ITEMS" | jq -c '
             sort_by([
@@ -229,6 +246,11 @@ jobs:
     needs: detect-changes
     if: needs.detect-changes.outputs.has_changes == 'true'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write       # Sigstore signing of build provenance
+      attestations: write   # store build provenance attestations
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -238,21 +260,25 @@ jobs:
         shell: bash
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up QEMU for multi-arch build
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
 
       - name: Build and publish images
+        id: publish
+        env:
+          SM_VER: ${{ matrix.sapMachineVersion }}
+          SM_FULL: ${{ matrix.sapMachineFullVersion }}
+          GL_VER: ${{ matrix.gardenLinuxVersion }}
+          GL_FULL: ${{ matrix.gardenLinuxFullVersion }}
+          FLAVOUR: ${{ matrix.flavour }}
+          SM_REGISTRY: ghcr.io/sap/sapmachine
+          REGISTRY_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-
-          SM_VER="${{ matrix.sapMachineVersion }}"
-          SM_FULL="${{ matrix.sapMachineFullVersion }}"
-          GL_VER="${{ matrix.gardenLinuxVersion }}"
-          GL_FULL="${{ matrix.gardenLinuxFullVersion }}"
-          FLAVOUR="${{ matrix.flavour }}"
-          SM_REGISTRY="ghcr.io/sap/sapmachine"
 
           echo "Building SapMachine ${SM_FULL} on GardenLinux ${GL_FULL} — flavour ${FLAVOUR}"
 
@@ -276,7 +302,7 @@ jobs:
           TAG_COUNT=$(echo "$TAGS" | jq 'length')
           echo "Tags to apply (${TAG_COUNT}): $(echo "$TAGS" | jq -r 'join(", ")')"
 
-          podman login -u token -p ${{ github.token }} ghcr.io
+          echo "$REGISTRY_TOKEN" | podman login -u token --password-stdin ghcr.io
 
           # Build the multi-arch image once using the first tag as the manifest name
           FIRST_TAG=$(echo "$TAGS" | jq -r '.[0]')
@@ -290,13 +316,35 @@ jobs:
 
           # Push the manifest to all tags
           echo "::group::Pushing ${TAG_COUNT} tags"
+          DIGEST=""
           for tag in $(echo "$TAGS" | jq -r '.[]'); do
             echo "Pushing ${SM_REGISTRY}:${tag}"
-            podman manifest push "${SM_REGISTRY}:${FIRST_TAG}" "docker://${SM_REGISTRY}:${tag}"
+            podman manifest push --digestfile "${RUNNER_TEMP}/digest" "${SM_REGISTRY}:${FIRST_TAG}" "docker://${SM_REGISTRY}:${tag}"
+            TAG_DIGEST=$(cat "${RUNNER_TEMP}/digest")
+            if [[ -n "$DIGEST" && "$TAG_DIGEST" != "$DIGEST" ]]; then
+              echo "::error::Digest mismatch for ${tag}: ${TAG_DIGEST} != ${DIGEST}"
+              exit 1
+            fi
+            DIGEST="$TAG_DIGEST"
           done
           echo "::endgroup::"
 
-          echo "Published ${TAG_COUNT} tags for ${DIR}"
+          echo "Published ${TAG_COUNT} tags for ${DIR} (${DIGEST})"
+
+          # Collect the manifest list digest plus all per-platform digests so that
+          # provenance is attested for every manifest consumers may resolve.
+          RAW=$(skopeo inspect --raw "docker://${SM_REGISTRY}@${DIGEST}")
+          {
+            echo "${DIGEST#sha256:}  ${SM_REGISTRY}"
+            echo "$RAW" | jq -r --arg n "$SM_REGISTRY" '.manifests[].digest | sub("^sha256:"; "") + "  " + $n'
+          } > "${RUNNER_TEMP}/subjects.txt"
+          cat "${RUNNER_TEMP}/subjects.txt"
+          echo "subjects=${RUNNER_TEMP}/subjects.txt" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: ${{ steps.publish.outputs.subjects }}
 
   # ============================================================================
   # Job 3: Re-push latest multi-arch image to make it appear on top of Github Container Registry UI
@@ -308,26 +356,57 @@ jobs:
       - build-and-publish
     if: needs.detect-changes.outputs.has_changes == 'true'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     steps:
       - name: Re-push latest multi-arch image
+        id: repush
+        env:
+          SM_REGISTRY: ghcr.io/sap/sapmachine
+          REGISTRY_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
 
-          SM_REGISTRY="ghcr.io/sap/sapmachine"
-          podman login -u token -p ${{ github.token }} ghcr.io
+          echo "$REGISTRY_TOKEN" | podman login -u token --password-stdin ghcr.io
 
           # Get per-platform digests from the existing manifest list
-          RAW=$(skopeo inspect --raw --creds token:${{ github.token }} docker://$SM_REGISTRY:latest)
+          RAW=$(skopeo inspect --raw "docker://${SM_REGISTRY}:latest")
           AMD64_DIGEST=$(echo "$RAW" | jq -r '.manifests[] | select(.platform.architecture=="amd64") | .digest')
           ARM64_DIGEST=$(echo "$RAW" | jq -r '.manifests[] | select(.platform.architecture=="arm64") | .digest')
 
+          # Do not blindly trust registry state: only re-publish platform images
+          # that carry a build provenance attestation from this repository.
+          for d in "$AMD64_DIGEST" "$ARM64_DIGEST"; do
+            if [[ ! "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || \
+               ! gh attestation verify "oci://${SM_REGISTRY}@${d}" --repo "$REPO" > /dev/null; then
+              echo "::warning::${SM_REGISTRY}@${d} has no valid provenance attestation from ${REPO} — skipping re-push of latest"
+              echo "skipped=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+
           # Create a new manifest list from the same platform images
-          podman manifest create $SM_REGISTRY:latest
-          podman manifest add --annotation "org.opencontainers.image.revision=$(date -u +%Y%m%d%H%M%S)" $SM_REGISTRY:latest docker://$SM_REGISTRY@${AMD64_DIGEST}
-          podman manifest add --annotation "org.opencontainers.image.revision=$(date -u +%Y%m%d%H%M%S)" $SM_REGISTRY:latest docker://$SM_REGISTRY@${ARM64_DIGEST}
+          REVISION=$(date -u +%Y%m%d%H%M%S)
+          podman manifest create "${SM_REGISTRY}:latest"
+          podman manifest add --annotation "org.opencontainers.image.revision=${REVISION}" "${SM_REGISTRY}:latest" "docker://${SM_REGISTRY}@${AMD64_DIGEST}"
+          podman manifest add --annotation "org.opencontainers.image.revision=${REVISION}" "${SM_REGISTRY}:latest" "docker://${SM_REGISTRY}@${ARM64_DIGEST}"
 
           # Push — new digest forces GHCR to update the "last pushed" timestamp
-          podman manifest push $SM_REGISTRY:latest docker://$SM_REGISTRY:latest
+          podman manifest push --digestfile "${RUNNER_TEMP}/digest" "${SM_REGISTRY}:latest" "docker://${SM_REGISTRY}:latest"
+          echo "skipped=false" >> "$GITHUB_OUTPUT"
+          echo "digest=$(cat "${RUNNER_TEMP}/digest")" >> "$GITHUB_OUTPUT"
+
+      - name: Attest provenance of re-pushed latest
+        if: steps.repush.outputs.skipped == 'false'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/sap/sapmachine
+          subject-digest: ${{ steps.repush.outputs.digest }}
 
   # ============================================================================
   # Job 4: Send failure notification email if any previous jobs failed
@@ -342,6 +421,7 @@ jobs:
       - repush-latest
     if: failure()
     runs-on: ubuntu-24.04
+    permissions: {}
     steps:
       - name: Build failure message
         id: failure-info
@@ -369,10 +449,13 @@ jobs:
           echo "EOF_DELIM" >> "$GITHUB_OUTPUT"
 
       - name: Send failure notification email
-        uses: dawidd6/action-send-mail@v24
+        uses: dawidd6/action-send-mail@27bf7a883db6de205849f760badd38a1a3ce0dd0 # v24
         with:
           server_address: ${{ secrets.SMTP_SERVER }}
           server_port: ${{ secrets.SMTP_PORT }}
+          # Implicit TLS is used automatically on port 465; on any other port
+          # refuse to send unless STARTTLS can be negotiated.
+          require_tls: true
           username: ${{ secrets.SMTP_USERNAME }}
           password: ${{ secrets.SMTP_PASSWORD }}
           subject: "❌ GardenLinux image pipeline failed – ${{ github.repository }}"
